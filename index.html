@@ -352,7 +352,9 @@ views.bill = () => {
   const lock = pending ? 'disabled' : '';
   $('#main').innerHTML = `${oldServer ? '<div class="card warn">⚠️ Google script is old. Cash + UPI and part payment will work after you deploy the new Code.gs.</div>' : ''}${lastBill ? `<div class="card"><b>✅ Bill ${esc(lastBill.billNo)} saved: ${rs(lastBill.total)}</b><div class="row"><button class="alt" id="again">Print again</button></div></div>` : ''}
     <div class="card"><div class="row" style="margin-top:0"><input id="code" list="plist" placeholder="Scan barcode or type product name" autocomplete="off">
-    <button id="cam">📷 Scan</button></div><datalist id="plist">${products.map(p => `<option value="${esc(p.name)}">`).join('')}</datalist></div>
+    <button id="cam">📷 Scan</button></div><datalist id="plist">${products.map(p => `<option value="${esc(p.name)}">`).join('')}</datalist>
+    <div class="row"><button class="alt" id="newProd" ${lock}>+ Add missing product</button></div></div>
+    <div id="quick"></div>
     <div class="card" id="cart"></div>
     <div class="card"><div id="sums"></div><div class="total" id="total"></div>${field('discount', 'Extra discount on whole bill (₹)', draft.discount, 'number')}
     <label>Payment</label><div class="row" style="margin-top:0">${[['cash', 'Cash'], ['upi', 'UPI'], ['part', 'Cash + UPI / Part'], ['udhar', 'Full udhar']]
@@ -376,12 +378,56 @@ views.bill = () => {
     if (!fromCamera) { const now = Date.now(); if (value === lastScan.code && now - lastScan.at < 600) return void (code.value = ''); lastScan = { code: value, at: now }; }
     const p = await lookup(value);
     if (tab !== 'bill') return;
-    if (!p) { beep(false); return msg('Product not found: ' + value, true); }
+    if (!p) {
+      beep(false); stopScan();
+      const isCode = /^[A-Za-z0-9-]*\d{4,}[A-Za-z0-9-]*$/.test(value);
+      quickProduct(isCode ? { barcode: value } : { name: value });
+      return msg('Product not found. Add it below.', true);
+    }
     const line = cart.find(l => l.id === p.id);
     $('#code').value = '';
     line ? line.qty++ : cart.unshift({ id: p.id, qty: 1 });
     beep(); msg('Added: ' + p.name + ' × ' + (line ? line.qty : 1)); draw(p.id);
   };
+  const panel = $('#quick');
+  const values = () => Object.fromEntries([...panel.querySelectorAll('[name]')].map(i => [i.name, i.value]));
+  // New product added from the billing page goes straight into the bill
+  const quickProduct = (p = {}) => {
+    const owner = user.role === 'owner';
+    panel.innerHTML = `<div class="card flash"><h3>Add missing product</h3>${field('barcode', 'Barcode (leave empty to generate)', p.barcode)}${field('name', 'Product name', p.name)}
+      ${field('price', 'Selling price (incl. GST)', '', 'number')}${owner ? field('cost', 'Purchase price', '', 'number') + discountFields({}) : ''}${field('gst', 'GST %', 0, 'number')}
+      ${field('stock', 'Quantity in stock (including this sale)', 1, 'number')}
+      <div class="row"><button id="qsave">Save and add to bill</button><button class="alt" id="qcancel">Cancel</button></div></div>`;
+    $('#qcancel').onclick = () => { panel.innerHTML = ''; $('#code').focus(); };
+    $('#qsave').onclick = () => run(async () => {
+      const f = values();
+      if (!(Number(f.stock) > 0)) throw new Error('Enter the quantity in stock');
+      if (f.price === '') throw new Error('Enter the selling price');
+      const saved = await api('saveProduct', { ...f, lowAt: 5 });
+      await refresh(); cart.unshift({ id: saved.id, qty: Math.min(1, Number(f.stock)) });
+      if (tab === 'bill') views.bill();
+      beep(); msg('Added to bill: ' + saved.name);
+    });
+    panel.querySelector(p.barcode ? '[name=name]' : '[name=barcode]').focus({ preventScroll: true });
+    panel.scrollIntoView({ behavior: 'smooth' });
+  };
+  const quickStock = p => {
+    panel.innerHTML = `<div class="card flash"><h3>Add stock: ${esc(p.name)}</h3><div class="due">Current stock: ${p.stock}</div>
+      ${field('qty', 'Quantity to add', '', 'number')}<div class="row"><button id="qsave">Add stock</button><button class="alt" id="qcancel">Cancel</button></div></div>`;
+    $('#qcancel').onclick = () => { panel.innerHTML = ''; };
+    const submit = () => run(async () => {
+      const f = values();
+      if (!(Number(f.qty) > 0)) throw new Error('Enter the quantity to add');
+      await restock(p, f); await refresh();
+      if (tab === 'bill') views.bill();
+      msg('Stock added for ' + p.name);
+    });
+    $('#qsave').onclick = submit;
+    onEnter(panel.querySelector('[name=qty]'), submit);
+    panel.querySelector('[name=qty]').focus({ preventScroll: true });
+    panel.scrollIntoView({ behavior: 'smooth' });
+  };
+  $('#newProd').onclick = () => quickProduct();
   const totals = () => {
     const x = payment();
     $('#total').textContent = 'Total: ' + rs(x.total);
@@ -397,7 +443,8 @@ views.bill = () => {
   const draw = flash => {
     cart = cart.filter(l => products.some(p => p.id === l.id));
     $('#cart').innerHTML = cart.map((l, i) => { const p = products.find(x => x.id === l.id);
-      return `<div class="item ${l.id === flash ? 'flash' : ''}"><div>${esc(p.name)}<br><small>${offText(p) ? '<s>' + rs(p.price) + '</s> ' : ''}${rs(net(p))} × ${l.qty} = <b>${rs(net(p) * l.qty)}</b> ${offText(p)} · stock ${p.stock}</small></div>
+      return `<div class="item ${l.id === flash ? 'flash' : ''}"><div>${esc(p.name)}<br><small>${offText(p) ? '<s>' + rs(p.price) + '</s> ' : ''}${rs(net(p))} × ${l.qty} = <b>${rs(net(p) * l.qty)}</b> ${offText(p)} · stock ${p.stock}</small>
+      ${l.qty > Number(p.stock) ? '<br><small class="low">Not enough stock</small>' : ''}<br><button class="alt" data-s="${i}" ${lock}>+ Stock</button></div>
       <button class="alt" data-m="${i}" ${lock} aria-label="Less">−</button><input type="number" step="any" min="0" value="${l.qty}" data-i="${i}" aria-label="Quantity" ${lock}>
       <button class="alt" data-p="${i}" ${lock} aria-label="More">+</button><button class="danger" data-x="${i}" ${lock} aria-label="Remove">✕</button></div>`; }).join('') || '<small>Scan an item to start the bill</small>';
     const change = (sel, fn) => $('#cart').querySelectorAll(sel).forEach(el => el[el.tagName === 'INPUT' ? 'onchange' : 'onclick'] = () => { fn(el); cart = cart.filter(l => l.qty > 0); draw(); });
@@ -405,6 +452,7 @@ views.bill = () => {
     change('[data-m]', el => cart[el.dataset.m].qty = round(cart[el.dataset.m].qty - 1));
     change('[data-p]', el => cart[el.dataset.p].qty = round(cart[el.dataset.p].qty + 1));
     change('[data-x]', el => cart[el.dataset.x].qty = 0);
+    $('#cart').querySelectorAll('[data-s]').forEach(b => b.onclick = () => quickStock(products.find(p => p.id === cart[b.dataset.s].id)));
     totals();
   };
   onEnter(code, v => add(v));
