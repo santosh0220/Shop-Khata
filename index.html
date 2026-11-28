@@ -1,0 +1,386 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Shop Khata</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;font:16px/1.4 system-ui,sans-serif;background:#f4f6f8;color:#17202a}
+header{background:#0f6e56;color:#fff;padding:10px 16px;display:flex;justify-content:space-between;gap:8px;align-items:center}
+nav{display:flex;gap:6px;overflow-x:auto;padding:8px 16px;background:#fff;border-bottom:1px solid #dde}
+main{max-width:760px;margin:auto;padding:16px}
+input,select,button{font:inherit;padding:10px;border:1px solid #bbc;border-radius:8px;width:100%;background:#fff;color:inherit}
+button{background:#0f6e56;color:#fff;border:0;cursor:pointer;width:auto}
+button.alt{background:#e5ecea;color:#17202a}
+button.on{background:#0f6e56;color:#fff}
+button:disabled{opacity:.5}
+label{display:block;font-size:13px;color:#556;margin-top:8px}
+.card{background:#fff;border:1px solid #dde;border-radius:12px;padding:12px;margin-bottom:12px}
+.row{display:flex;gap:8px;align-items:center;margin-top:8px;flex-wrap:wrap}
+.row>input,.row>select{flex:1;min-width:120px;width:auto}
+.item{display:flex;gap:8px;align-items:center;padding:8px 0;border-bottom:1px solid #eef}
+.item>div:first-child{flex:1;min-width:0}
+.item input{width:76px}
+small{color:#667}
+.low{color:#a32d2d;font-weight:600}
+#msg{position:fixed;left:16px;right:16px;bottom:16px;padding:12px;border-radius:8px;color:#fff;display:none;z-index:9;text-align:center}
+#reader{max-width:420px;margin:8px auto}
+#printArea{display:none}
+@media print{
+ body>*:not(#printArea){display:none!important}
+ body{background:#fff;color:#000}
+ #printArea{display:block}
+ .receipt{width:72mm;font:12px monospace}
+ .receipt table{width:100%;border-collapse:collapse}
+ .receipt td{padding:2px 0;vertical-align:top}
+ .label{width:50mm;text-align:center;page-break-after:always;font:11px sans-serif}
+ .label svg{max-width:100%}
+}
+</style>
+</head>
+<body>
+<header><b id="shop">Shop Khata</b><span id="who"></span></header>
+<nav id="nav"></nav>
+<main id="main"></main>
+<div id="msg" role="status"></div>
+<div id="printArea"></div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jsbarcode/3.11.6/JsBarcode.all.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/html5-qrcode/2.3.8/html5-qrcode.min.js"></script>
+<script>
+// PASTE your Apps Script web app URL between the quotes (it ends with /exec)
+const API_URL = 'AKfycbzEUOGwDXOUS8DCvh9aH2oOtDHoD0A9AoQwUhzJu2JxOwjO5kLRTQJ21ed0MBVoklqs';
+
+const $ = s => document.querySelector(s);
+const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const rs = n => '₹' + Number(n || 0).toFixed(2);
+const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
+const store = {
+  get() { try { return sessionStorage.getItem('token'); } catch { return null; } },
+  set(v) { try { v ? sessionStorage.setItem('token', v) : sessionStorage.removeItem('token'); } catch {} }
+};
+
+let token = store.get(), user = null, settings = {}, products = [], customers = [];
+let tab = 'bill', cart = [], pending = null, scanner = null, busy = false;
+const retryIds = {}; // same request ID on retry, so nothing is saved twice
+
+function msg(text, bad) {
+  const m = $('#msg');
+  m.textContent = text; m.style.background = bad ? '#a32d2d' : '#17202a'; m.style.display = 'block';
+  clearTimeout(msg.t); msg.t = setTimeout(() => m.style.display = 'none', 4000);
+}
+
+async function api(action, data) {
+  let out;
+  try {
+    // text/plain avoids a CORS preflight, which Apps Script cannot answer
+    const r = await fetch(API_URL, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify({ action, data, token }) });
+    out = await r.json();
+  } catch {
+    const e = new Error('No connection to the server. Check internet and try again.'); e.network = true; throw e;
+  }
+  if (!out.ok) {
+    if (out.error === 'SESSION_EXPIRED') { logout(); throw new Error('Please log in again'); }
+    throw new Error(out.error);
+  }
+  return out.data;
+}
+
+// Runs one action at a time and shows errors
+async function run(fn) {
+  if (busy) return;
+  busy = true; document.body.style.cursor = 'wait'; msg('Please wait…');
+  try { $('#msg').style.display = 'block'; await fn(); if ($('#msg').textContent === 'Please wait…') $('#msg').style.display = 'none'; }
+  catch (e) { msg(e.message, true); }
+  finally { busy = false; document.body.style.cursor = ''; }
+}
+
+async function once(action, data) {
+  const key = action + JSON.stringify(data);
+  retryIds[key] = retryIds[key] || uid();
+  const out = await api(action, { ...data, requestId: retryIds[key] });
+  delete retryIds[key];
+  return out;
+}
+
+async function refresh() {
+  [products, customers] = await Promise.all([api('products'), api('customers')]);
+}
+
+const form = () => Object.fromEntries([...document.querySelectorAll('#main [name]')].map(i => [i.name, i.value]));
+const field = (name, label, value = '', type = 'text') =>
+  `<label>${label}<input name="${name}" type="${type}" ${type === 'number' ? 'step="any" min="0"' : ''} value="${esc(value)}"></label>`;
+const customerOptions = (sel, first) => `<option value="">${first}</option>` +
+  customers.map(c => `<option value="${c.id}" ${c.id === sel ? 'selected' : ''}>${esc(c.name)} ${esc(c.phone)}</option>`).join('');
+
+/* ---------- login ---------- */
+function showLogin() {
+  stopScan(); $('#nav').innerHTML = ''; $('#who').textContent = '';
+  $('#main').innerHTML = `<form class="card" id="loginForm"><h2>Login</h2>${field('id', 'Login ID')}${field('password', 'Password', '', 'password')}
+    <div class="row"><button>Log in</button></div></form>`;
+  $('#loginForm').onsubmit = e => { e.preventDefault(); run(async () => {
+    const out = await api('login', form());
+    token = out.token; store.set(token); await start(out);
+  }); };
+}
+function logout() { token = null; store.set(null); user = null; cart = []; pending = null; showLogin(); }
+async function start(info) {
+  user = info.user; settings = info.settings;
+  await refresh();
+  $('#shop').textContent = settings.shopName || 'Shop Khata';
+  $('#who').innerHTML = `${esc(user.name)} <button class="alt" id="out">Log out</button>`;
+  $('#out').onclick = logout;
+  show('bill');
+}
+
+function show(t) {
+  stopScan(); tab = t;
+  const tabs = [['bill', 'Billing'], ['products', 'Products'], ['return', 'Return'], ['khata', 'Khata'],
+    ...(user.role === 'owner' ? [['report', 'Report'], ['users', 'Staff'], ['settings', 'Settings']] : []), ['password', 'Password']];
+  $('#nav').innerHTML = tabs.map(([k, n]) => `<button class="${k === t ? 'on' : 'alt'}" data-t="${k}">${n}</button>`).join('');
+  $('#nav').querySelectorAll('button').forEach(b => b.onclick = () => show(b.dataset.t));
+  views[t]();
+}
+
+/* ---------- scanning ---------- */
+function stopScan() {
+  if (!scanner) return;
+  const s = scanner; scanner = null;
+  s.stop().then(() => s.clear()).catch(() => {});
+  $('#reader')?.remove();
+}
+async function camera(onCode) {
+  if (scanner) return stopScan();
+  if (!window.Html5Qrcode) return msg('Camera scanner did not load', true);
+  $('#main').insertAdjacentHTML('afterbegin', '<div id="reader"></div>');
+  const s = new Html5Qrcode('reader');
+  let last = '', at = 0;
+  try {
+    await s.start({ facingMode: 'environment' }, { fps: 10, qrbox: { width: 260, height: 140 } }, code => {
+      if (code === last && Date.now() - at < 2500) { at = Date.now(); return; }
+      last = code; at = Date.now(); navigator.vibrate?.(80); onCode(code);
+    });
+    scanner = s;
+  } catch { $('#reader')?.remove(); msg('Camera not available. Allow camera permission.', true); }
+}
+const onEnter = (el, fn) => el.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); fn(el.value.trim()); } });
+
+/* ---------- printing ---------- */
+function printBill(b) {
+  const gst = settings.gstEnabled === 'yes' && Number(b.tax) > 0;
+  $('#printArea').innerHTML = `<div class="receipt"><center><b>${esc(settings.shopName)}</b><br>${esc(settings.address)}<br>${esc(settings.phone)}
+    ${gst ? '<br>GSTIN: ' + esc(settings.gstin) : ''}</center><hr>Bill ${esc(b.billNo)}<br>${esc(b.date)}<br>${b.customerName ? 'Customer: ' + esc(b.customerName) + '<br>' : ''}<hr><table>
+    ${b.items.map(i => `<tr><td>${esc(i.name)}<br>${i.qty} x ${i.price.toFixed(2)}${gst ? ' (GST ' + i.gst + '%)' : ''}</td><td align="right">${(i.qty * i.price).toFixed(2)}</td></tr>`).join('')}
+    </table><hr><table><tr><td>Subtotal</td><td align="right">${rs(b.subtotal)}</td></tr><tr><td>Discount</td><td align="right">${rs(b.discount)}</td></tr>
+    <tr><td><b>TOTAL</b></td><td align="right"><b>${rs(b.total)}</b></td></tr>${gst ? `<tr><td>Includes CGST</td><td align="right">${rs(b.tax / 2)}</td></tr><tr><td>Includes SGST</td><td align="right">${rs(b.tax / 2)}</td></tr>` : ''}
+    </table>Paid by: ${esc(b.mode)}<br>Staff: ${esc(b.user)}<hr><center>Thank you!</center></div>`;
+  window.print();
+}
+function printLabels(p, count) {
+  if (!window.JsBarcode) return msg('Barcode library did not load', true);
+  $('#printArea').innerHTML = Array.from({ length: count }, () =>
+    `<div class="label"><b>${esc(p.name)}</b><br><svg></svg><br>${rs(p.price)}</div>`).join('');
+  document.querySelectorAll('#printArea svg').forEach(s => JsBarcode(s, p.barcode, { format: 'CODE128', height: 40, width: 1.6, fontSize: 12, margin: 4 }));
+  window.print();
+}
+
+const views = {};
+
+/* ---------- billing ---------- */
+views.bill = () => {
+  $('#main').innerHTML = `<div class="card"><div class="row"><input id="code" list="plist" placeholder="Scan barcode or type product name" autocomplete="off">
+    <button class="alt" id="cam">Camera</button></div><datalist id="plist">${products.map(p => `<option value="${esc(p.name)}">`).join('')}</datalist></div>
+    <div class="card" id="cart"></div>
+    <div class="card">${field('discount', 'Discount (₹)', pending?.discount ?? 0, 'number')}
+    <label>Payment<select name="mode"><option value="cash">Cash</option><option value="upi">UPI</option><option value="udhar">Udhar</option></select></label>
+    <label>Customer (needed for udhar)<select name="customerId">${customerOptions(pending?.customerId, 'Walk-in')}</select></label>
+    <h2 id="total"></h2><div class="row"><button id="save">${pending ? 'Retry saving bill' : 'Save and print bill'}</button><button class="alt" id="clear">Clear</button></div></div>`;
+  if (pending) $('[name=mode]').value = pending.mode;
+  const code = $('#code');
+  const add = value => {
+    if (pending) return msg('Press Retry first. The last bill is not confirmed yet.', true);
+    const p = products.find(x => x.barcode === value) || products.find(x => x.name.toLowerCase() === value.toLowerCase());
+    if (!p) return msg('Product not found: ' + value, true);
+    const line = cart.find(l => l.id === p.id);
+    line ? line.qty++ : cart.push({ id: p.id, qty: 1 });
+    code.value = ''; draw();
+  };
+  const total = () => {
+    const sum = cart.reduce((s, l) => s + l.qty * products.find(p => p.id === l.id).price, 0);
+    $('#total').textContent = 'Total: ' + rs(sum - Number($('[name=discount]').value || 0));
+  };
+  const draw = () => {
+    cart = cart.filter(l => products.some(p => p.id === l.id));
+    $('#cart').innerHTML = cart.map((l, i) => { const p = products.find(x => x.id === l.id);
+      return `<div class="item"><div>${esc(p.name)}<br><small>${rs(p.price)} · stock ${p.stock}</small></div>
+      <input type="number" step="any" min="0" value="${l.qty}" data-i="${i}" aria-label="Quantity" ${pending ? 'disabled' : ''}><button class="alt" data-x="${i}" ${pending ? 'disabled' : ''}>✕</button></div>`; }).join('') || '<small>No items yet</small>';
+    $('#cart').querySelectorAll('[data-i]').forEach(el => el.onchange = () => { cart[el.dataset.i].qty = Number(el.value); cart = cart.filter(l => l.qty > 0); draw(); });
+    $('#cart').querySelectorAll('[data-x]').forEach(el => el.onclick = () => { cart.splice(el.dataset.x, 1); draw(); });
+    total();
+  };
+  onEnter(code, add);
+  code.onchange = () => { if (products.some(p => p.name === code.value)) add(code.value); };
+  $('#cam').onclick = () => camera(add);
+  $('[name=discount]').oninput = total;
+  $('#clear').onclick = () => {
+    if (pending && !confirm('This bill may already be saved. Check the Report before billing again. Clear it?')) return;
+    pending = null; cart = []; views.bill();
+  };
+  $('#save').onclick = () => run(async () => {
+    if (!pending) {
+      if (!cart.length) throw new Error('The bill is empty');
+      const f = form();
+      if (f.mode === 'udhar' && !f.customerId) throw new Error('Select a customer for udhar (add in Khata)');
+      pending = { ...f, items: cart.map(l => ({ productId: l.id, qty: l.qty })), requestId: uid() };
+    }
+    let bill;
+    try { bill = await api('sale', pending); }
+    catch (e) { if (!e.network) pending = null; if (tab === 'bill' && user) views.bill(); throw e; }
+    pending = null; cart = [];
+    msg('Saved bill ' + bill.billNo);
+    printBill(bill);
+    await refresh(); if (tab === 'bill') views.bill();
+  });
+  draw(); code.focus();
+};
+
+/* ---------- products ---------- */
+views.products = (edit) => {
+  const p = edit || {}, owner = user.role === 'owner';
+  $('#main').innerHTML = `<div class="card"><h3>${p.id ? 'Edit product' : 'New product'}</h3>
+    <label>Barcode on the box (leave empty to generate)</label><div class="row" style="margin-top:0"><input name="barcode" value="${esc(p.barcode)}"><button class="alt" id="cam">Camera</button></div>
+    ${field('name', 'Product name', p.name)}${field('price', 'Selling price (incl. GST)', p.price, 'number')}
+    ${owner ? field('cost', 'Purchase price', p.cost, 'number') : ''}${field('gst', 'GST %', p.gst ?? 0, 'number')}
+    ${p.id ? '' : field('stock', 'Opening stock', 0, 'number')}${field('lowAt', 'Warn when stock is at or below', p.lowAt ?? 5, 'number')}
+    <div class="row"><button id="save">Save product</button>${p.id ? '<button class="alt" id="cancel">Cancel</button>' : ''}</div></div>
+    <div class="card"><input id="find" placeholder="Search name or barcode"><div id="list"></div></div>`;
+  onEnter($('[name=barcode]'), () => $('[name=name]').focus());
+  $('#cam').onclick = () => camera(c => { $('[name=barcode]').value = c; stopScan(); });
+  if (p.id) $('#cancel').onclick = () => show('products');
+  $('#save').onclick = () => run(async () => {
+    const saved = await api('saveProduct', { ...form(), id: p.id });
+    await refresh(); show('products'); msg('Saved. Barcode: ' + saved.barcode);
+  });
+  const list = () => {
+    const q = $('#find').value.toLowerCase();
+    const found = products.filter(x => (x.name + ' ' + x.barcode).toLowerCase().includes(q)).slice(0, 100);
+    $('#list').innerHTML = found.map(x => `<div class="item"><div>${esc(x.name)}<br><small>${esc(x.barcode)} · ${rs(x.price)} · </small>
+      <small class="${Number(x.stock) <= Number(x.lowAt) ? 'low' : ''}">stock ${x.stock}</small></div>
+      <button class="alt" data-a="stock" data-id="${x.id}">+ Stock</button><button class="alt" data-a="label" data-id="${x.id}">Label</button>
+      ${owner ? `<button class="alt" data-a="edit" data-id="${x.id}">Edit</button>` : ''}</div>`).join('') || '<small>No products</small>';
+    $('#list').querySelectorAll('button').forEach(b => b.onclick = () => {
+      const x = products.find(i => i.id === b.dataset.id);
+      if (b.dataset.a === 'edit') { show('products'); views.products(x); scrollTo(0, 0); }
+      else if (b.dataset.a === 'label') { const n = parseInt(prompt('How many labels?', '1'), 10); if (n > 0) printLabels(x, Math.min(n, 100)); }
+      else { const qty = prompt('Quantity received for ' + x.name); if (qty) run(async () => {
+        await once('addStock', { productId: x.id, qty }); await refresh(); list(); msg('Stock added'); }); }
+    });
+  };
+  $('#find').oninput = list; list();
+};
+
+/* ---------- sales return ---------- */
+views.return = () => {
+  $('#main').innerHTML = `<div class="card"><div class="row"><input id="no" placeholder="Bill number, e.g. B000001"><button id="go">Find bill</button></div></div><div id="res"></div>`;
+  const find = () => run(async () => {
+    const b = await api('bill', { billNo: $('#no').value });
+    $('#res').innerHTML = `<div class="card"><b>${esc(b.billNo)}</b> · ${rs(b.total)} · ${esc(b.mode)}<br><small>${esc(b.date)} ${esc(b.customerName)}</small>
+      ${b.items.map(i => `<div class="item"><div>${esc(i.name)}<br><small>sold ${i.qty}, returned ${i.returned}</small></div>
+      <input type="number" min="0" step="any" max="${i.qty - i.returned}" value="0" data-id="${i.productId}" aria-label="Return quantity"></div>`).join('')}
+      <label>Refund by<select id="mode">${b.mode === 'udhar' ? '<option value="udhar">Reduce udhar</option>' : '<option value="cash">Cash</option><option value="upi">UPI</option>'}</select></label>
+      <div class="row"><button id="ret">Save return</button><button class="alt" id="re">Reprint bill</button></div></div>`;
+    $('#re').onclick = () => printBill(b);
+    $('#ret').onclick = () => { if (!confirm('Save this sales return?')) return; run(async () => {
+      const items = [...document.querySelectorAll('#res [data-id]')].map(i => ({ productId: i.dataset.id, qty: Number(i.value) })).filter(i => i.qty > 0);
+      const r = await once('saleReturn', { billNo: b.billNo, mode: $('#mode').value, items });
+      await refresh();
+      $('#res').innerHTML = `<div class="card">Return ${esc(r.returnNo)} saved. Refund ${rs(r.amount)} (${esc(r.mode)}).</div>`;
+    }); };
+  });
+  $('#go').onclick = find; onEnter($('#no'), find);
+};
+
+/* ---------- khata ---------- */
+views.khata = (sel) => {
+  const get = customers.filter(c => c.balance > 0).reduce((s, c) => s + c.balance, 0);
+  const give = customers.filter(c => c.balance < 0).reduce((s, c) => s - c.balance, 0);
+  const c = customers.find(x => x.id === sel);
+  $('#main').innerHTML = `<div class="card"><b>You will get ${rs(get)}</b> · You will give ${rs(give)}</div>
+    <div class="card"><label>Customer or supplier<select id="cust">${customerOptions(sel, 'Select')}</select></label><div id="detail"></div></div>
+    <div class="card"><h3>Add new</h3>${field('name', 'Name')}${field('phone', 'Phone', '', 'tel')}
+    <label>Type<select name="type"><option value="customer">Customer</option><option value="supplier">Supplier</option></select></label><div class="row"><button id="add">Add</button></div></div>`;
+  $('#cust').onchange = e => views.khata(e.target.value);
+  $('#add').onclick = () => run(async () => {
+    const { name, phone, type } = form();
+    const out = await api('saveCustomer', { name, phone, type }); await refresh(); views.khata(out.id); msg('Added');
+  });
+  if (!c) return;
+  $('#detail').innerHTML = `<h2>${c.balance >= 0 ? 'You will get ' + rs(c.balance) : 'You will give ' + rs(-c.balance)}</h2>
+    <div class="row"><input id="amt" type="number" min="0" step="any" placeholder="Amount"><input id="note" placeholder="Note"></div>
+    <div class="row"><button data-k="udhar">You gave (udhar)</button><button data-k="jama">You got (jama)</button><button class="alt" id="wa">WhatsApp reminder</button></div><div id="hist"><small>Loading…</small></div>`;
+  $('#detail').querySelectorAll('[data-k]').forEach(b => b.onclick = () => run(async () => {
+    await once('khata', { customerId: c.id, type: b.dataset.k, amount: $('#amt').value, note: $('#note').value });
+    await refresh(); views.khata(c.id); msg('Saved');
+  }));
+  $('#wa').onclick = () => {
+    let n = c.phone.replace(/\D/g, ''); if (n.length === 10) n = '91' + n;
+    if (!n || c.balance <= 0) return msg('Needs a phone number and a pending amount', true);
+    window.open(`https://wa.me/${n}?text=${encodeURIComponent(`Namaste ${c.name}, ${rs(c.balance)} is pending at ${settings.shopName}.`)}`, '_blank', 'noopener');
+  };
+  api('ledger', { customerId: c.id }).then(list => {
+    if ($('#cust')?.value !== c.id) return;
+    $('#hist').innerHTML = list.map(k => `<div class="item"><div>${esc(k.type)} <b>${rs(k.amount)}</b><br><small>${esc(k.date)} · ${esc(k.user)} ${esc(k.note)}</small></div></div>`).join('') || '<small>No entries</small>';
+  }).catch(e => msg(e.message, true));
+};
+
+/* ---------- owner screens ---------- */
+views.report = () => {
+  const today = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+  $('#main').innerHTML = `<div class="card"><div class="row"><input id="date" type="date" value="${today}"><button id="go">Show</button></div></div><div id="res"></div>`;
+  const load = () => run(async () => {
+    const r = await api('report', { date: $('#date').value });
+    const low = products.filter(p => Number(p.stock) <= Number(p.lowAt));
+    $('#res').innerHTML = `<div class="card">Bills: ${r.bills}<br>Sales: ${rs(r.sales)}<br>Returns: ${rs(r.returns)}<br><b>Net sales: ${rs(r.net)}</b>
+      <hr>Net cash: ${rs(r.cash)}<br>Net UPI: ${rs(r.upi)}<br>Net udhar: ${rs(r.udhar)}</div>
+      <div class="card"><b>Sales by staff</b><br>${Object.entries(r.staff).map(([u, v]) => esc(u) + ': ' + rs(v)).join('<br>') || '-'}</div>
+      <div class="card"><b>Low stock</b><br>${low.map(p => esc(p.name) + ': ' + p.stock).join('<br>') || 'None'}</div>`;
+  });
+  $('#go').onclick = load; load();
+};
+views.users = () => {
+  $('#main').innerHTML = `<div class="card"><h3>Add or update staff</h3>${field('id', 'Login ID')}${field('name', 'Name')}
+    ${field('password', 'Password (leave empty to keep old one)', '', 'password')}
+    <label>Role<select name="role"><option value="staff">Staff</option><option value="owner">Owner</option></select></label>
+    <label>Can log in<select name="active"><option value="yes">Yes</option><option value="no">No (blocked)</option></select></label>
+    <div class="row"><button id="save">Save</button></div></div><div class="card" id="list">Loading…</div>`;
+  const load = async () => {
+    const list = await api('users'); if (tab !== 'users') return;
+    $('#list').innerHTML = list.map(u => `<div class="item"><div>${esc(u.name)}<br><small>${esc(u.id)} · ${esc(u.role)} · ${u.active === 'yes' ? 'active' : 'blocked'}</small></div><button class="alt" data-id="${esc(u.id)}">Edit</button></div>`).join('');
+    $('#list').querySelectorAll('button').forEach(b => b.onclick = () => {
+      const u = list.find(x => String(x.id) === b.dataset.id);
+      ['id', 'name', 'role', 'active'].forEach(k => $(`#main [name=${k}]`).value = u[k]); scrollTo(0, 0);
+    });
+  };
+  $('#save').onclick = () => run(async () => { await api('saveUser', form()); msg('Saved'); show('users'); });
+  load().catch(e => msg(e.message, true));
+};
+views.settings = () => {
+  $('#main').innerHTML = `<div class="card">${field('shopName', 'Shop name', settings.shopName)}${field('address', 'Address', settings.address)}${field('phone', 'Phone', settings.phone)}
+    <label>GST on bills<select name="gstEnabled"><option value="no">Off</option><option value="yes">On</option></select></label>${field('gstin', 'GSTIN', settings.gstin)}
+    <div class="row"><button id="save">Save</button></div></div>`;
+  $('[name=gstEnabled]').value = settings.gstEnabled || 'no';
+  $('#save').onclick = () => run(async () => { settings = await api('saveSettings', form()); $('#shop').textContent = settings.shopName; msg('Saved'); });
+};
+views.password = () => {
+  $('#main').innerHTML = `<div class="card">${field('oldPassword', 'Old password', '', 'password')}${field('newPassword', 'New password (6+ characters)', '', 'password')}<div class="row"><button id="save">Change password</button></div></div>`;
+  $('#save').onclick = () => run(async () => { await api('changePassword', form()); logout(); msg('Password changed. Log in again.'); });
+};
+
+if (!API_URL.startsWith('https://')) $('#main').innerHTML = '<div class="card">Setup needed: open index.html and paste your Apps Script web app URL in <b>API_URL</b>.</div>';
+else if (token) { $('#main').textContent = 'Loading…'; api('me').then(start).catch(e => { showLogin(); msg(e.message, true); }); }
+else showLogin();
+</script>
+</body>
+</html>
